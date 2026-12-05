@@ -15,6 +15,7 @@ data:
   fallback_kaggle_root: "/kaggle/input"
   # Caso seja executado localmente, pode ser sobrescrito via --data-dir
   local_fallback_dir: "data"
+  img_size: 224                  # Resolução de entrada otimizada para orçamento GPU T4/P100 (100% dos dados)
   image_size: 224                # Compatível nativamente com Swin-Tiny (224), ConvNeXt, DINOv2 (interp) e RAD-DINO (224/518)
   dinov2_image_size: 224         # DINOv2 interpola pos_embed de 518 -> 224 via timm dynamic_img_size=True
   num_workers: 2                 # Ideal para ambientes Kaggle (evita overhead de multiprocessing)
@@ -66,8 +67,8 @@ data:
 training:
   batch_size: 32                 # Seguro para T4/P100 16GB em FP16 (grad_accum=1)
   grad_accum_steps: 1
-  epochs: 15
-  early_stopping_patience: 5
+  epochs: 8                      # Otimizado para orçamento de GPU no Kaggle com 100% dos dados SIIM
+  early_stopping_patience: 4
   use_amp: true                  # FP16 Automatic Mixed Precision (T4/P100)
   max_grad_norm: 1.0
   weight_decay: 0.01
@@ -81,7 +82,7 @@ training:
   warmup_ratio: 0.10             # 10% warmup linear
   min_lr: 1.0e-6
   # Estratégia LP-FT / LLRD
-  lp_epochs: 3                   # Épocas de linear probe antes do descongelamento total no modo LP-FT
+  lp_epochs: 2                   # Épocas de linear probe antes do descongelamento total no modo LP-FT
   llrd_decay: 0.75               # Fator de decaimento por camada caso LLRD seja selecionado
 
 models:
