@@ -1,0 +1,116 @@
+# ==============================================================================
+# Trabalho Prático 2 — COVID-19 Chest X-Ray (Transfer Learning, Augmentation & XAI)
+# Configuração Padrão Otimizada para GPU Kaggle T4 / P100 (16GB VRAM)
+# ==============================================================================
+
+project:
+  name: "ap2-covid19-cxr"
+  repo_url: "https://github.com/eduu777/tp2"
+  seeds: [42, 123, 2026]
+  output_dir: "outputs"
+
+data:
+  input_root: "/kaggle/input"
+  # Caso seja executado localmente, pode ser sobrescrito via --data-dir
+  local_fallback_dir: "data"
+  image_size: 224                # Compatível nativamente com Swin-Tiny (224), ConvNeXt, DINOv2 (interp) e RAD-DINO (224/518)
+  dinov2_image_size: 224         # DINOv2 interpola pos_embed de 518 -> 224 via timm dynamic_img_size=True
+  num_workers: 2                 # Ideal para ambientes Kaggle (evita overhead de multiprocessing)
+  n_splits: 5
+  val_fold: 0                    # Fold 0 = validação fixa; Folds 1..4 = treino (StratifiedGroupKFold)
+  pin_memory: true
+  # Normalização padrão ImageNet (compatível com timm e microsoft/rad-dino)
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+  # Opcional: colunas candidatas para autodetecção de CSV no /kaggle/input
+  label_candidates:
+    - "label"
+    - "target"
+    - "class"
+    - "finding"
+    - "covid"
+    - "Negative for Pneumonia"
+    - "Typical Appearance"
+    - "Indeterminate Appearance"
+    - "Atypical Appearance"
+  patient_id_candidates:
+    - "patient_id"
+    - "PatientID"
+    - "patient"
+    - "subject_id"
+    - "StudyInstanceUID"
+    - "study_id"
+  path_candidates:
+    - "filepath"
+    - "file_path"
+    - "image_path"
+    - "path"
+    - "id"
+    - "image_id"
+    - "filename"
+    - "file_name"
+
+training:
+  batch_size: 32                 # Seguro para T4/P100 16GB em FP16 (grad_accum=1)
+  grad_accum_steps: 1
+  epochs: 15
+  early_stopping_patience: 5
+  use_amp: true                  # FP16 Automatic Mixed Precision (T4/P100)
+  max_grad_norm: 1.0
+  weight_decay: 0.01
+  label_smoothing: 0.0
+  use_class_weights: true        # Ponderação inversa à frequência na CrossEntropyLoss
+  # Taxas de aprendizado padrão
+  lr_head_frozen: 1.0e-3
+  lr_const: 1.0e-4
+  lr_backbone: 1.0e-4
+  lr_head: 5.0e-4
+  warmup_ratio: 0.10             # 10% warmup linear
+  min_lr: 1.0e-6
+  # Estratégia LP-FT / LLRD
+  lp_epochs: 3                   # Épocas de linear probe antes do descongelamento total no modo LP-FT
+  llrd_decay: 0.75               # Fator de decaimento por camada caso LLRD seja selecionado
+
+models:
+  convnext_tiny:
+    backbone: "convnext_tiny"
+    source: "timm"
+    pretrained: true
+    drop_rate: 0.2
+  swin_tiny_patch4_window7_224:
+    backbone: "swin_tiny_patch4_window7_224"
+    source: "timm"
+    pretrained: true
+    drop_rate: 0.2
+  vit_base_patch14_dinov2:
+    backbone: "vit_base_patch14_dinov2.lvd142m"
+    source: "timm"
+    pretrained: true
+    drop_rate: 0.2
+  rad_dino:
+    backbone: "microsoft/rad-dino"
+    source: "huggingface"
+    pretrained: true
+    drop_rate: 0.2
+
+baselines_tp1:
+  hog_orientations: 8
+  hog_pixels_per_cell: [16, 16]
+  hog_cells_per_block: [2, 2]
+  hog_image_size: 128
+  hist_bins: 32
+  lgbm_n_estimators: 300
+  lgbm_learning_rate: 0.05
+  lgbm_num_leaves: 31
+
+evaluation:
+  bootstrap_samples: 1000
+  confidence_level: 0.95
+  primary_metric: "roc_auc"
+
+xai:
+  num_samples_grid: 6            # Amostras para painéis qualitativos (TP, FP, FN, TN)
+  sanity_check_samples: 8        # Amostras para Teste de Sanidade de Adebayo et al.
+  ig_steps: 32                   # Passos para Integrated Gradients (Captum)
+  occlusion_patch: 28            # Tamanho da janela de oclusão
+  occlusion_stride: 14

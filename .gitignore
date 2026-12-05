@@ -1,0 +1,43 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Outputs pesados, pesos, predições e caches locais
+outputs/checkpoints/
+outputs/predictions/*.parquet
+outputs/logs/*.log
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.parquet
+
+# Dados locais e arquivos DICOM/PNG
+data/
+*.dcm
+*.png
+*.jpg
+*.jpeg
+!outputs/figures/*.png
+
+# LaTeX build artifacts
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/*.toc
+paper/*.synctex.gz
+
+# Jupyter / IDE
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

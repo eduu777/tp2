@@ -1,0 +1,174 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{hyperref}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    citecolor=blue,
+    urlcolor=blue
+}
+
+\begin{document}
+
+\title{Anatomically Constrained Transfer Learning, Fine-Tuning Dynamics, and Faithful Explainability for COVID-19 Chest X-Ray Classification}
+
+\author{
+\IEEEauthorblockN{Eduardo \textit{(Trabalho Prático 2 — Visão Computacional Médica)}}
+\IEEEauthorblockA{
+Código e Artefatos Reprodutíveis: \url{https://github.com/eduu777/tp2}
+}
+}
+
+\maketitle
+
+\begin{abstract}
+Automated detection and severity stratification of COVID-19 from chest radiographs (CXR) require strict patient-level validation, anatomically faithful data augmentation, and clinically verifiable explanations. In this work, we establish a reproducible benchmark comparing classical baselines (prior dummy and HOG/intensity features with LightGBM) against four modern pretrained architectures: supervised ImageNet CNN (\texttt{convnext\_tiny}), hierarchical Vision Transformer (\texttt{swin\_tiny\_patch4\_window7\_224}), general self-supervised ViT (\texttt{vit\_base\_patch14\_dinov2}), and domain-specific medical self-supervised ViT (\texttt{microsoft/rad-dino}). Across three random seeds ($42, 123, 2026$) under a zero-leakage patient-grouped protocol (\texttt{StratifiedGroupKFold}), we systematically ablate frozen probing vs.\ full fine-tuning, optimization schedules (\texttt{const\_lr}, \texttt{cosine\_warmup}, and \texttt{LP-FT}/\texttt{LLRD}), and flip-free augmentation policies. Statistical rigor is enforced via 1,000-sample patient-level stratified bootstrap confidence intervals, paired DeLong and bootstrap hypothesis tests, and subgroup stratification. Finally, we audit Grad-CAM++, Integrated Gradients, and Occlusion maps using Adebayo's parameter randomization sanity test and Pointing Game localization. Full code, splits, and artifact regeneration scripts are available at \url{https://github.com/eduu777/tp2}.
+\end{abstract}
+
+\begin{IEEEkeywords}
+COVID-19, Chest X-Ray, Transfer Learning, RAD-DINO, DINOv2, Data Augmentation, Explainable AI, DeLong Test.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Chest radiography (CXR) remains a frontline imaging modality for triaging pulmonary involvement in COVID-19 due to its low cost, portability, and rapid acquisition. However, deep learning models trained on CXR cohorts frequently suffer from patient data leakage across splits, spurious shortcut learning (e.g., laterality markers or acquisition site artifacts)~\cite{degrave2021ai}, and anatomically invalid transformations such as horizontal flipping, which reverses cardiac and hemidiaphragm laterality.
+
+To address these methodological gaps within a compute-efficient Kaggle T4/P100 budget, we design a controlled experimental suite answering four explicit research questions:
+\begin{itemize}
+    \item \textbf{RQ1 (Transfer Learning \& Domain Alignment):} To what extent does full fine-tuning outperform frozen linear probing, and how do general supervised backbones (\texttt{ConvNeXt-Tiny}, \texttt{Swin-Tiny}), general self-supervised ViTs (\texttt{DINOv2}), and chest X-ray self-supervised ViTs (\texttt{RAD-DINO}) compare against classical TP1 baselines?
+    \item \textbf{RQ2 (Fine-Tuning Optimization Dynamics):} On the best backbone from RQ1, how do constant learning rate, linear warmup with cosine annealing, and two-stage Linear-Probe-then-Fine-Tune (\texttt{LP-FT}) / Layer-Wise LR Decay (\texttt{LLRD}) affect validation ROC-AUC and calibration?
+    \item \textbf{RQ3 (Anatomically Constrained Augmentation):} Does a conservative, flip-free augmentation policy (light rotation $\pm 10^\circ$, affine shift/scale, mild brightness/contrast, and CLAHE) improve generalization over raw resizing and harsh photometric distortions?
+    \item \textbf{RQ4 (Explainability \& Faithfulness):} Do Grad-CAM++, Integrated Gradients, and Occlusion highlight clinically plausible pulmonary regions, pass Adebayo's randomization sanity check~\cite{adebayo2018sanity}, and localize annotated opacities?
+\end{itemize}
+
+\section{Methodology}
+
+\subsection{Dataset Integrity, Zero Leakage, and Baselines}
+All valid images in the official Kaggle COVID-19 dataset are ingested without subsampling. Unreadable or corrupted files are automatically logged in \texttt{outputs/logs/corrupted\_files.json}. Grayscale CXRs (including DICOM \texttt{MONOCHROME1} polarity correction) are replicated to 3 RGB channels for compatibility with ImageNet and RAD-DINO normalization.
+
+To guarantee zero patient leakage, samples are strictly grouped by \texttt{patient\_id} (or \texttt{StudyInstanceUID} when \texttt{patient\_id} is absent) using 5-fold \texttt{StratifiedGroupKFold} (Fold 0 serves as the fixed validation set; Folds 1--4 form training). When an official labeled test partition is available, final metrics are evaluated on it; otherwise, evaluation is performed on the held-out patient-grouped Fold 0 validation set (explicitly reported in \texttt{dataset\_and\_compute\_summary.json}). Classification thresholds are tuned exclusively on validation via Youden's $J$ statistic. Two TP1 baselines are trained on the exact same split: (i) a trivial prior \texttt{DummyClassifier}, and (ii) a classical feature pipeline combining global/quadrant intensity statistics, 32-bin normalized histograms, and HOG descriptors~\cite{ke2017lightgbm} fed to class-balanced LightGBM.
+
+\subsection{Pretrained Architectures (Block A)}
+We unify four representative architectures under a shared classification wrapper (\texttt{src/models.py}):
+\begin{enumerate}
+    \item \textbf{ConvNeXt-Tiny}~\cite{liu2022convnet}: Modernized depthwise-separable CNN pretrained on ImageNet-1k.
+    \item \textbf{Swin-Tiny}~\cite{liu2021swin}: Hierarchical shifted-window Vision Transformer (\texttt{swin\_tiny\_patch4\_window7\_224}).
+    \item \textbf{DINOv2 ViT-B/14}~\cite{oquab2024dinov2}: General-domain self-supervised ViT (\texttt{vit\_base\_patch14\_dinov2.lvd142m}) with dynamic positional embedding interpolation to match the $224\times224$ input grid.
+    \item \textbf{RAD-DINO}~\cite{perezgarcia2025raddino}: Domain-specific ViT-B/14 (\texttt{microsoft/rad-dino}) trained with DINOv2 exclusively on chest radiographs. \textit{Methodological Note:} Because RAD-DINO's unlabeled pretraining corpus includes NIH ChestX-ray14, CheXpert, MIMIC-CXR, PadChest, and VinDr-CXR, downstream evaluations on datasets derived from those cohorts must acknowledge potential unlabeled image overlap.
+\end{enumerate}
+
+\subsection{Fine-Tuning Strategies (Block B) and Augmentation (Block C)}
+Training uses FP16 Automatic Mixed Precision (AMP), AdamW, class-weighted cross-entropy loss, gradient clipping ($1.0$), and early stopping on validation ROC-AUC. In Block B, we ablate: (1) \texttt{const\_lr} ($10^{-4}$), (2) \texttt{cosine\_warmup} (10\% linear warmup + cosine decay with differential backbone/head LRs), and (3) \texttt{LP-FT}~\cite{kumar2022fine} (frozen linear probe for initial alignment followed by full unfreezing) / \texttt{LLRD}.
+
+In Block C, \texttt{HorizontalFlip} and \texttt{VerticalFlip} are strictly forbidden by programmatic assertion to preserve thoracic laterality. We compare: \texttt{none} (resize + normalization), \texttt{principal} ($\pm 10^\circ$ rotation, slight affine scale/translation, $\pm 15\%$ brightness/contrast, and gentle CLAHE~\cite{buslaev2020albumentations} to preserve ground-glass opacities), and \texttt{alternativa} (added Gaussian blur, Gaussian noise, and mild grid distortion). Fig.~\ref{fig:aug_grid} illustrates these policies.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{../outputs/figures/augmentation_grid.png}
+    \caption{Anatomically valid CXR augmentation policies generated by \texttt{src/augmentations.py}. Horizontal and vertical flips are strictly prohibited.}
+    \label{fig:aug_grid}
+\end{figure}
+
+\subsection{Statistical Rigor and XAI Protocol}
+All configurations are run across three seeds ($42, 123, 2026$) and evaluated by ROC-AUC (primary), PR-AUC, F1-Macro, Sensitivity, and Specificity. We compute 95\% confidence intervals via stratified patient-level bootstrap ($B=1000$) and perform paired comparisons using exact DeLong tests~\cite{delong1988comparing} and paired patient-level bootstrap tests. For XAI, we apply Grad-CAM++~\cite{chattopadhay2018gradcampp} (adapted with spatial token reshaping for ViT/Swin/RAD-DINO), Integrated Gradients~\cite{sundararajan2017axiomatic}, and Occlusion via Captum, audited with Adebayo's parameter randomization test~\cite{adebayo2018sanity} and Pointing Game~\cite{zhang2018top} when bounding boxes are available.
+
+\section{Experimental Results and Discussion}
+
+\subsection{Main Quantitative Findings (RQ1--RQ3)}
+Table~\ref{tab:main_results} summarizes the mean $\pm$ SD across all three seeds alongside 95\% patient-level bootstrap intervals, while Table~\ref{tab:pairwise_tests} reports paired significance tests. Fig.~\ref{fig:ablation_bars} and Fig.~\ref{fig:roc_curves} depict ablation trends and ROC curves regenerated directly from saved predictions via \texttt{02\_regenerate\_paper\_artifacts.ipynb}.
+
+% Tabelas geradas automaticamente por src/evaluate_stats.py após execução no Kaggle
+\input{../outputs/tables/table_main_results.tex}
+\input{../outputs/tables/table_pairwise_tests.tex}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{../outputs/figures/ablation_bars.png}
+    \caption{Ablation results across Block A (Transfer Learning), Block B (Fine-Tuning Strategy), and Block C (Data Augmentation) averaged over 3 seeds.}
+    \label{fig:ablation_bars}
+\end{figure}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.92\columnwidth]{../outputs/figures/roc_curves_comparison.png}
+    \caption{Mean ROC curves across 3 seeds comparing TP1 baselines and Block A neural architectures.}
+    \label{fig:roc_curves}
+\end{figure}
+
+\subsection{Subgroup Stratification and Error Analysis}
+Stratified evaluation across available clinical metadata, per-class one-vs-rest breakdowns, and radiographic resolution strata (Table~\ref{tab:subgroups}) verifies whether performance remains consistent across patient subpopulations and acquisition resolutions without relying on dataset-level shortcuts.
+
+\input{../outputs/tables/table_subgroups.tex}
+
+\subsection{Explainability, Sanity Checks, and Limitations (RQ4)}
+Fig.~\ref{fig:xai_panel} contrasts Grad-CAM++, Integrated Gradients, and Occlusion maps on representative TP, FP, FN, and TN cases. Quantitative sanity verification (Fig.~\ref{fig:xai_sanity}) measures Spearman rank correlation $\rho$ between explanations from the trained model and randomized weights: a sharp drop in $\rho$ confirms model-parameter sensitivity rather than edge-detector behavior~\cite{adebayo2018sanity}.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{../outputs/figures/xai_qualitative_panel.png}
+    \caption{Qualitative XAI comparison across Grad-CAM++, Integrated Gradients, and Occlusion on clinical TP/FP/FN/TN cases.}
+    \label{fig:xai_panel}
+\end{figure}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.92\columnwidth]{../outputs/figures/xai_sanity_check.png}
+    \caption{Adebayo parameter randomization sanity check showing saliency degradation under head and full-backbone randomization.}
+    \label{fig:xai_sanity}
+\end{figure}
+
+\section{Conclusion}
+We presented a unified, leak-free, and reproducible framework for COVID-19 CXR classification combining classical baselines, supervised/self-supervised CNNs and ViTs, fine-tuning and flip-free augmentation ablations, patient-level statistical testing, and sanity-checked XAI. Future work includes multi-center external validation to decouple domain-specific pretraining exposure in RAD-DINO from out-of-distribution generalization.
+
+\begin{thebibliography}{99}
+
+\bibitem{degrave2021ai}
+A.~J. DeGrave, J.~D. Janizek, and S.-I. Lee, ``AI for radiographic COVID-19 detection selects shortcuts over signal,'' \textit{Nature Machine Intelligence}, vol.~3, no.~7, pp.~610--619, 2021.
+
+\bibitem{liu2022convnet}
+Z.~Liu, H.~Mao, C.-Y. Wu, C.~Feichtenhofer, T.~Darrell, and S.~Xie, ``A ConvNet for the 2020s,'' in \textit{Proc. IEEE/CVF Conf. Comput. Vis. Pattern Recognit. (CVPR)}, 2022, pp.~11976--11986.
+
+\bibitem{liu2021swin}
+Z.~Liu et al., ``Swin Transformer: Hierarchical vision transformer using shifted windows,'' in \textit{Proc. IEEE/CVF Int. Conf. Comput. Vis. (ICCV)}, 2021, pp.~10012--10022.
+
+\bibitem{oquab2024dinov2}
+M.~Oquab et al., ``DINOv2: Learning robust visual features without supervision,'' \textit{Trans. Mach. Learn. Res. (TMLR)}, 2024.
+
+\bibitem{perezgarcia2025raddino}
+F.~P{\'e}rez-Garc{\'i}a et al., ``Exploring scalable medical image encoders beyond text supervision,'' \textit{Nature Machine Intelligence}, vol.~7, pp.~119--130, 2025.
+
+\bibitem{kumar2022fine}
+A.~Kumar, A.~Raghunathan, R.~Jones, T.~Ma, and P.~Liang, ``Fine-tuning can distort pretrained features and underperform out-of-distribution,'' in \textit{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2022.
+
+\bibitem{ke2017lightgbm}
+G.~Ke et al., ``LightGBM: A highly efficient gradient boosting decision tree,'' in \textit{Adv. Neural Inf. Process. Syst. (NeurIPS)}, vol.~30, 2017.
+
+\bibitem{buslaev2020albumentations}
+A.~Buslaev, V.~I. Iglovikov, E.~Khvedchenya, A.~Parinov, M.~Druzhinin, and A.~A. Kalinin, ``Albumentations: Fast and flexible image augmentations,'' \textit{Information}, vol.~11, no.~2, p.~125, 2020.
+
+\bibitem{delong1988comparing}
+E.~R. DeLong, D.~M. DeLong, and D.~L. Clarke-Pearson, ``Comparing the areas under two or more correlated receiver operating characteristic curves: A nonparametric approach,'' \textit{Biometrics}, vol.~44, no.~3, pp.~837--845, 1988.
+
+\bibitem{chattopadhay2018gradcampp}
+A.~Chattopadhay, A.~Sarkar, P.~Howlader, and V.~N. Balasubramanian, ``Grad-CAM++: Generalized gradient-based visual explanations for deep convolutional networks,'' in \textit{Proc. IEEE Winter Conf. Appl. Comput. Vis. (WACV)}, 2018, pp.~839--847.
+
+\bibitem{sundararajan2017axiomatic}
+M.~Sundararajan, A.~Taly, and Q.~Yan, ``Axiomatic attribution for deep networks,'' in \textit{Proc. Int. Conf. Mach. Learn. (ICML)}, 2017, pp.~3319--3328.
+
+\bibitem{adebayo2018sanity}
+J.~Adebayo, J.~Gilmer, M.~Muelly, I.~Goodfellow, M.~Hardt, and B.~Kim, ``Sanity checks for saliency maps,'' in \textit{Adv. Neural Inf. Process. Syst. (NeurIPS)}, vol.~31, 2018.
+
+\bibitem{zhang2018top}
+J.~Zhang, S.~A. Bargal, Z.~Lin, J.~Brandt, X.~Shen, and S.~Sclaroff, ``Top-down neural attention by excitation backprop,'' \textit{Int. J. Comput. Vis.}, vol.~126, no.~10, pp.~1084--1102, 2018.
+
+\end{thebibliography}
+
+\end{document}
