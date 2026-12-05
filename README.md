@@ -1,30 +1,33 @@
 # AP2 — COVID-19 Chest X-Ray: Transfer Learning, Data Augmentation & Explainable AI
 
-Repositório oficial do **Trabalho Prático 2** (`https://github.com/eduu777/tp2`), desenvolvido para classificação de radiografias de tórax (COVID-19) no Kaggle (GPU **T4 / P100**) com protocolo científico rigoroso, prevenção estrita de vazamento por paciente, ablações sistemáticas, testes estatísticos pareados e interpretabilidade auditada.
+Repositório oficial do **Trabalho Prático 2 — Grupo G4** (`https://github.com/eduu777/tp2`), desenvolvido para classificação multiclasse de radiografias de tórax no desafio oficial **RSNA 2021 / SIIM-FISABIO-RSNA COVID-19 Detection** (`/kaggle/input/siim-covid19-detection`, GPU **T4 / P100**), com protocolo científico rigoroso, prevenção estrita de vazamento por `StudyInstanceUID`, ablações sistemáticas, testes estatísticos pareados e interpretabilidade auditada.
+
+- **Anexo A (Declaração de Contribuição — Grupo G4):** [TP2_G4_contribuicao.md](TP2_G4_contribuicao.md)
 
 ---
 
 ## Estrutura do Repositório
 
 ```text
-ap2/
+tp2/
 ├── configs/
-│   └── default.yaml                         # Hiperparâmetros, seeds [42, 123, 2026], resolução (224x224)
+│   └── default.yaml                         # Hiperparâmetros, seeds [42, 123, 2026], /kaggle/input/siim-covid19-detection
 ├── src/
 │   ├── __init__.py
-│   ├── dataset.py                           # Autodetecção em /kaggle/input, log de corrompidos, StratifiedGroupKFold, 1->3 canais
+│   ├── dataset.py                           # SIIM train_study_level + train_image_level, pydicom (RescaleSlope/Intercept + MONOCHROME1), StratifiedGroupKFold por StudyInstanceUID
 │   ├── baselines_tp1.py                     # DummyClassifier(prior) + Pipeline Clássico (HOG/Hist + LightGBM)
 │   ├── augmentations.py                     # Albumentations (SEM flip horizontal/vertical) + augmentation_grid.png
 │   ├── models.py                            # Wrappers: ConvNeXt-Tiny, Swin-Tiny, DINOv2 (interp) e microsoft/rad-dino
 │   ├── finetune_strategies.py               # const_lr, cosine_warmup, lp_ft_or_llrd (LP-FT / LLRD)
 │   ├── train.py                             # Treino FP16 AMP, AdamW, early stopping, checkpoints, Youden's J, .parquet
 │   ├── evaluate_stats.py                    # Média ± DP, IC 95% Bootstrap por paciente, DeLong, subgrupos e LaTeX
-│   └── explainability.py                    # Grad-CAM++ (CNN/ViT), Captum (IG/Oclusão), Sanidade (Adebayo), Pointing Game
+│   └── explainability.py                    # Grad-CAM++ (CNN/ViT), Captum (IG/Oclusão), Sanidade (Adebayo), Pointing Game com coluna boxes
 ├── notebooks/
 │   ├── 01_run_kaggle_experiments.ipynb      # Orquestrador completo para Kaggle GPU
 │   └── 02_regenerate_paper_artifacts.ipynb  # Regenera TODAS as tabelas/figuras do artigo sem retreinar
 ├── paper/
 │   └── main.tex                             # Artigo IEEEtran (máx. 4 páginas) com RQs e 13 referências reais
+├── TP2_G4_contribuicao.md                   # Anexo A — Declaração de Contribuição do Grupo G4
 ├── requirements.txt
 ├── .gitignore
 └── README.md
@@ -34,7 +37,7 @@ ap2/
 
 ## Protocolo Científico e Decisões Críticas
 
-1. **Zero Vazamento & 100% dos Dados:** Agrupamento estrito por `patient_id` (ou `StudyInstanceUID`) via `StratifiedGroupKFold(n_splits=5)` (Fold 0 = validação fixa; Folds 1–4 = treino), salvo em `outputs/splits/patient_split.csv`. Arquivos corrompidos são registrados em `outputs/logs/corrupted_files.json`.
+1. **Dataset Oficial & Zero Vazamento:** Cruzamento de `train_study_level.csv` (4 classes: *Negative for Pneumonia*, *Typical Appearance*, *Indeterminate Appearance*, *Atypical Appearance*) com `train_image_level.csv` (`StudyInstanceUID` e `boxes`) em `/kaggle/input/siim-covid19-detection`. Leitura DICOM (`.dcm`) via `pydicom` aplicando `RescaleSlope`, `RescaleIntercept` e inversão de `MONOCHROME1`. Agrupamento estrito por `StudyInstanceUID` via `StratifiedGroupKFold(n_splits=5)` (Fold 0 = validação fixa; Folds 1–4 = treino), salvo em `outputs/splits/patient_split.csv`. Arquivos corrompidos são registrados em `outputs/logs/corrupted_files.json`.
 2. **Restrição Anatômica em CXR:** `HorizontalFlip` e `VerticalFlip` são **programaticamente proibidos** em `src/augmentations.py` para preservar a lateralidade do coração e hemitórax.
 3. **Cuidado Metodológico com `RAD-DINO`:** `microsoft/rad-dino` foi pré-treinado de forma auto-supervisionada em coortes públicas (incluindo NIH ChestX-ray14 e PadChest). Caso o dataset Kaggle selecionado compartilhe imagens dessas bases, essa sobreposição não-supervisionada é documentada tanto em `src/models.py` quanto na Seção II-B e Conclusão do artigo.
 4. **Rigor Estatístico:** Todas as variantes rodam nas 3 seeds (`42, 123, 2026`), exportam predições para `outputs/predictions/*.parquet`, e são comparadas com IC 95% (Bootstrap estratificado por paciente, $B=1000$) e testes pareados (DeLong exato + Bootstrap pareado).

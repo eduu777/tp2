@@ -22,9 +22,10 @@
 \title{Anatomically Constrained Transfer Learning, Fine-Tuning Dynamics, and Faithful Explainability for COVID-19 Chest X-Ray Classification}
 
 \author{
-\IEEEauthorblockN{Eduardo \textit{(Trabalho Prático 2 — Visão Computacional Médica)}}
+\IEEEauthorblockN{Felipe Freires da Costa, Eduardo Nobre Nogueira de Oliveira, Pedro Paulo Alves dos Santos Nunes}
 \IEEEauthorblockA{
-Código e Artefatos Reprodutíveis: \url{https://github.com/eduu777/tp2}
+Grupo G4 — Visão Computacional Médica (TP2)\\
+Repositório Reprodutível: \url{https://github.com/eduu777/tp2}
 }
 }
 
@@ -52,9 +53,9 @@ To address these methodological gaps within a compute-efficient Kaggle T4/P100 b
 \section{Methodology}
 
 \subsection{Dataset Integrity, Zero Leakage, and Baselines}
-All valid images in the official Kaggle COVID-19 dataset are ingested without subsampling. Unreadable or corrupted files are automatically logged in \texttt{outputs/logs/corrupted\_files.json}. Grayscale CXRs (including DICOM \texttt{MONOCHROME1} polarity correction) are replicated to 3 RGB channels for compatibility with ImageNet and RAD-DINO normalization.
+All valid DICOM (\texttt{.dcm}) radiographs in the official \textbf{RSNA 2021 / SIIM-FISABIO-RSNA COVID-19 Detection} dataset (\texttt{/kaggle/input/siim-covid19-detection}) are ingested via \texttt{pydicom} without subsampling, applying \texttt{RescaleSlope}, \texttt{RescaleIntercept}, and \texttt{MONOCHROME1} polarity inversion before 3-channel RGB replication. Study-level labels from \texttt{train\_study\_level.csv} (4 classes: \textit{Negative for Pneumonia}, \textit{Typical}, \textit{Indeterminate}, and \textit{Atypical Appearance}) are joined with \texttt{train\_image\_level.csv} (preserving \texttt{boxes} for Pointing Game localization). Unreadable files are logged in \texttt{outputs/logs/corrupted\_files.json}.
 
-To guarantee zero patient leakage, samples are strictly grouped by \texttt{patient\_id} (or \texttt{StudyInstanceUID} when \texttt{patient\_id} is absent) using 5-fold \texttt{StratifiedGroupKFold} (Fold 0 serves as the fixed validation set; Folds 1--4 form training). When an official labeled test partition is available, final metrics are evaluated on it; otherwise, evaluation is performed on the held-out patient-grouped Fold 0 validation set (explicitly reported in \texttt{dataset\_and\_compute\_summary.json}). Classification thresholds are tuned exclusively on validation via Youden's $J$ statistic. Two TP1 baselines are trained on the exact same split: (i) a trivial prior \texttt{DummyClassifier}, and (ii) a classical feature pipeline combining global/quadrant intensity statistics, 32-bin normalized histograms, and HOG descriptors~\cite{ke2017lightgbm} fed to class-balanced LightGBM.
+To guarantee zero leakage, samples are strictly grouped by \texttt{StudyInstanceUID} using 5-fold \texttt{StratifiedGroupKFold} (Fold 0 serves as the fixed held-out validation set since official Kaggle test images are unlabeled; Folds 1--4 form training). Two TP1 baselines are trained on the exact same split: (i) a trivial prior \texttt{DummyClassifier}, and (ii) a classical feature pipeline combining global/quadrant intensity statistics, 32-bin normalized histograms, and HOG descriptors~\cite{ke2017lightgbm} fed to class-balanced LightGBM.
 
 \subsection{Pretrained Architectures (Block A)}
 We unify four representative architectures under a shared classification wrapper (\texttt{src/models.py}):

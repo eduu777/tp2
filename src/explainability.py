@@ -220,10 +220,15 @@ def _parse_boxes(raw_val: Any, orig_w: int, orig_h: int, target_size: int) -> Li
     """Converte coluna `boxes` (formato SIIM JSON/str) para lista (xmin, ymin, xmax, ymax) escalada."""
     if raw_val is None or (isinstance(raw_val, float) and np.isnan(raw_val)) or str(raw_val).strip() == "":
         return []
+    raw_str = str(raw_val).strip()
+    parsed = None
     try:
-        parsed = ast.literal_eval(str(raw_val))
+        parsed = json.loads(raw_str)
     except Exception:
-        return []
+        try:
+            parsed = ast.literal_eval(raw_str)
+        except Exception:
+            return []
     if not isinstance(parsed, list):
         return []
 
@@ -246,9 +251,9 @@ def evaluate_pointing_game(
     eval_tfm: Any,
     image_size: int,
     device: torch.device,
-    max_samples: int = 50,
+    max_samples: int = 100,
 ) -> Dict[str, Any]:
-    """Avalia Pointing Game se a coluna `boxes` com anotações estiver disponível."""
+    """Avalia Pointing Game se a coluna `boxes` com anotações (ex: SIIM train_image_level.csv) estiver disponível."""
     if "boxes" not in df_eval.columns:
         return {"bboxes_available": False, "reason": "Coluna 'boxes' ausente no dataset."}
 
@@ -256,24 +261,41 @@ def evaluate_pointing_game(
     if annotated.empty:
         return {"bboxes_available": False, "reason": "Nenhuma amostra com bounding boxes válidas no conjunto avaliado."}
 
-    hits = 0
+    hits_cam = 0
+    hits_ig = 0
     total = 0
     for _, row in annotated.iterrows():
-        boxes = _parse_boxes(row["boxes"], int(row["orig_width"]), int(row["orig_height"]), image_size)
+        gray = read_cxr_grayscale(row["filepath"])
+        orig_h, orig_w = gray.shape[:2]
+        if "orig_width" in row and pd.notna(row["orig_width"]) and int(row["orig_width"]) > 0:
+            orig_w = int(row["orig_width"])
+        if "orig_height" in row and pd.notna(row["orig_height"]) and int(row["orig_height"]) > 0:
+            orig_h = int(row["orig_height"])
+
+        boxes = _parse_boxes(row["boxes"], orig_w, orig_h, image_size)
         if not boxes:
             continue
-        rgb = grayscale_to_rgb(read_cxr_grayscale(row["filepath"]))
+        rgb = grayscale_to_rgb(gray)
         x = eval_tfm(image=rgb)["image"].unsqueeze(0).to(device)
-        cam_map = compute_gradcam_pp(model, x, int(row["label"]))
-        py, px = np.unravel_index(np.argmax(cam_map), cam_map.shape)
-        hit = any(xmin <= px <= xmax and ymin <= py <= ymax for (xmin, ymin, xmax, ymax) in boxes)
-        hits += int(hit)
+        target_cls = int(row["label"]) if "label" in row and pd.notna(row["label"]) else int(row["y_true"])
+
+        cam_map = compute_gradcam_pp(model, x, target_cls)
+        py_c, px_c = np.unravel_index(np.argmax(cam_map), cam_map.shape)
+        if any(xmin <= px_c <= xmax and ymin <= py_c <= ymax for (xmin, ymin, xmax, ymax) in boxes):
+            hits_cam += 1
+
+        ig_map, _ = compute_captum_attributions(model, x, target_cls, ig_steps=16, occlusion_patch=28, occlusion_stride=28)
+        py_i, px_i = np.unravel_index(np.argmax(ig_map), ig_map.shape)
+        if any(xmin <= px_i <= xmax and ymin <= py_i <= ymax for (xmin, ymin, xmax, ymax) in boxes):
+            hits_ig += 1
+
         total += 1
 
     return {
         "bboxes_available": True,
         "n_evaluated": total,
-        "pointing_game_accuracy": round(hits / max(1, total), 4),
+        "gradcam_pp_pointing_game_accuracy": round(hits_cam / max(1, total), 4),
+        "integrated_gradients_pointing_game_accuracy": round(hits_ig / max(1, total), 4),
     }
 
 
@@ -282,13 +304,16 @@ def evaluate_pointing_game(
 # ==============================================================================
 
 def _select_clinical_cases(df_merged: pd.DataFrame, n_samples: int = 6) -> pd.DataFrame:
-    """Seleciona casos representativos (TP, FP, FN, TN) para análise qualitativa."""
+    """Seleciona casos representativos (TP, FP, FN, TN) compatíveis com binário ou SIIM 4-classes."""
     df_m = df_merged.copy()
-    positive_cls = int(df_m["y_true"].max())
+    n_unique = df_m["y_true"].nunique()
+    # Em SIIM 4-classes, classe 1 ('Typical Appearance') é o achado positivo principal de COVID-19;
+    # em binário, classe 1 também é positiva.
+    positive_cls = 1 if (n_unique > 2 and (df_m["y_true"] == 1).any()) else int(df_m["y_true"].max())
     tp = df_m[(df_m["y_true"] == positive_cls) & (df_m["y_pred"] == positive_cls)].head(2)
-    fp = df_m[(df_m["y_true"] != positive_cls) & (df_m["y_pred"] == positive_cls)].head(1)
+    fp = df_m[(df_m["y_true"] == 0) & (df_m["y_pred"] == positive_cls)].head(1)
     fn = df_m[(df_m["y_true"] == positive_cls) & (df_m["y_pred"] != positive_cls)].head(2)
-    tn = df_m[(df_m["y_true"] != positive_cls) & (df_m["y_pred"] != positive_cls)].head(1)
+    tn = df_m[(df_m["y_true"] == 0) & (df_m["y_pred"] == 0)].head(1)
     selected = pd.concat([tp, fp, fn, tn], ignore_index=True).drop_duplicates(subset=["image_id"])
     if len(selected) < n_samples:
         extra = df_m[~df_m["image_id"].isin(selected["image_id"])].head(n_samples - len(selected))

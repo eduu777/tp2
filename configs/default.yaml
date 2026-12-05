@@ -4,24 +4,37 @@
 # ==============================================================================
 
 project:
-  name: "ap2-covid19-cxr"
+  name: "tp2-siim-covid19-cxr"
   repo_url: "https://github.com/eduu777/tp2"
   seeds: [42, 123, 2026]
   output_dir: "outputs"
 
 data:
-  input_root: "/kaggle/input"
+  dataset_name: "siim-fisabio-rsna-covid19-detection"
+  input_root: "/kaggle/input/siim-covid19-detection"
+  fallback_kaggle_root: "/kaggle/input"
   # Caso seja executado localmente, pode ser sobrescrito via --data-dir
   local_fallback_dir: "data"
   image_size: 224                # Compatível nativamente com Swin-Tiny (224), ConvNeXt, DINOv2 (interp) e RAD-DINO (224/518)
   dinov2_image_size: 224         # DINOv2 interpola pos_embed de 518 -> 224 via timm dynamic_img_size=True
   num_workers: 2                 # Ideal para ambientes Kaggle (evita overhead de multiprocessing)
   n_splits: 5
-  val_fold: 0                    # Fold 0 = validação fixa; Folds 1..4 = treino (StratifiedGroupKFold)
+  val_fold: 0                    # Fold 0 = validação fixa; Folds 1..4 = treino (StratifiedGroupKFold por StudyInstanceUID)
   pin_memory: true
   # Normalização padrão ImageNet (compatível com timm e microsoft/rad-dino)
   mean: [0.485, 0.456, 0.406]
   std: [0.229, 0.224, 0.225]
+  siim:
+    study_csv: "train_study_level.csv"
+    image_csv: "train_image_level.csv"
+    group_by: "StudyInstanceUID"
+    classes:
+      - "Negative for Pneumonia"
+      - "Typical Appearance"
+      - "Indeterminate Appearance"
+      - "Atypical Appearance"
+    dicom_apply_rescale: true
+    dicom_invert_monochrome1: true
   # Opcional: colunas candidatas para autodetecção de CSV no /kaggle/input
   label_candidates:
     - "label"

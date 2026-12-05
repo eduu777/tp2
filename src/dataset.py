@@ -28,6 +28,12 @@ from PIL import Image
 from sklearn.model_selection import StratifiedGroupKFold
 from torch.utils.data import DataLoader, Dataset
 
+try:
+    from tqdm import tqdm
+except ImportError:
+    def tqdm(iterable: Any, **_kwargs: Any) -> Any:  # type: ignore[misc]
+        return iterable
+
 logger = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".dcm"}
@@ -40,7 +46,13 @@ def load_config(config_path: str | Path = "configs/default.yaml") -> Dict[str, A
 
 
 def resolve_data_root(cfg: Dict[str, Any], data_dir_override: Optional[str] = None) -> Path:
-    """Resolve o diretório raiz dos dados (prioriza --data-dir, depois /kaggle/input)."""
+    """
+    Resolve o diretório raiz dos dados:
+    1. `--data-dir` explícito
+    2. `/kaggle/input/siim-covid19-detection` (`input_root`)
+    3. `/kaggle/input` (`fallback_kaggle_root`, caso montado em subpasta alternativa)
+    4. `data/` (`local_fallback_dir`)
+    """
     if data_dir_override:
         p = Path(data_dir_override)
         if p.exists():
@@ -51,20 +63,39 @@ def resolve_data_root(cfg: Dict[str, Any], data_dir_override: Optional[str] = No
     if kaggle_root.exists() and any(kaggle_root.iterdir()):
         return kaggle_root
 
+    fallback_kaggle = Path(cfg["data"].get("fallback_kaggle_root", "/kaggle/input"))
+    if fallback_kaggle.exists() and any(fallback_kaggle.iterdir()):
+        return fallback_kaggle
+
     fallback = Path(cfg["data"]["local_fallback_dir"])
     if fallback.exists():
         return fallback
 
     raise FileNotFoundError(
-        f"Nenhum diretório de dados encontrado em '{kaggle_root}' nem em '{fallback}'."
+        f"Nenhum diretório de dados encontrado em '{kaggle_root}', '{fallback_kaggle}' nem em '{fallback}'."
     )
+
+
+def _dicom_scalar(ds: Any, attr: str, default: float) -> float:
+    """Extrai valor escalar seguro de tag DICOM (trata MultiValue, string ou ausência)."""
+    val = getattr(ds, attr, None)
+    if val is None or val == "":
+        return default
+    try:
+        if isinstance(val, (list, tuple)) or hasattr(val, "__iter__") and not isinstance(val, (str, bytes)):
+            val = list(val)[0]
+        return float(val)
+    except Exception:
+        return default
 
 
 def read_cxr_grayscale(image_path: str | Path) -> np.ndarray:
     """
-    Lê uma radiografia de tórax (PNG/JPG/TIFF/DICOM) e retorna array uint8 (H, W) em escala de cinza.
-    Trata DICOMs com PhotometricInterpretation == MONOCHROME1 invertendo a polaridade para que
-    estruturas densas (osso/opacidade) permaneçam claras.
+    Lê uma radiografia de tórax (DICOM .dcm ou PNG/JPG/TIFF) e retorna array uint8 (H, W) em escala de cinza.
+    Para DICOMs do desafio SIIM-FISABIO-RSNA COVID-19:
+    - Aplica `RescaleSlope` e `RescaleIntercept` (Modality LUT).
+    - Trata `PhotometricInterpretation == MONOCHROME1` invertendo a polaridade para que
+      estruturas densas (osso/opacidade pulmonar) permaneçam claras.
     """
     path = Path(image_path)
     suffix = path.suffix.lower()
@@ -74,12 +105,17 @@ def read_cxr_grayscale(image_path: str | Path) -> np.ndarray:
 
         ds = pydicom.dcmread(str(path))
         arr = ds.pixel_array.astype(np.float32)
-        if getattr(ds, "PhotometricInterpretation", "") == "MONOCHROME1":
-            arr = np.max(arr) - arr
-        # Aplica RescaleSlope/Intercept se disponíveis
-        slope = float(getattr(ds, "RescaleSlope", 1.0))
-        intercept = float(getattr(ds, "RescaleIntercept", 0.0))
+
+        # 1) Aplica RescaleSlope / RescaleIntercept (Modality LUT)
+        slope = _dicom_scalar(ds, "RescaleSlope", 1.0)
+        intercept = _dicom_scalar(ds, "RescaleIntercept", 0.0)
         arr = arr * slope + intercept
+
+        # 2) Inverte MONOCHROME1 (0 = branco -> 0 = preto, padrão MONOCHROME2)
+        photometric = str(getattr(ds, "PhotometricInterpretation", "")).strip().upper()
+        if photometric == "MONOCHROME1":
+            arr = np.max(arr) - arr
+
         arr_min, arr_max = float(np.min(arr)), float(np.max(arr))
         if arr_max > arr_min:
             arr = (arr - arr_min) / (arr_max - arr_min) * 255.0
@@ -166,48 +202,81 @@ def _resolve_image_path(
     return None
 
 
-def _detect_siim_format(csv_files: List[Path], root: Path, image_index: Dict[str, List[Path]]) -> Optional[pd.DataFrame]:
-    """Detecta formato oficial SIIM-FISABIO-RSNA COVID-19 (train_study_level.csv + train_image_level.csv)."""
-    study_csv = next((p for p in csv_files if "study_level" in p.name.lower()), None)
-    image_csv = next((p for p in csv_files if "image_level" in p.name.lower()), None)
+def _detect_siim_format(
+    csv_files: List[Path],
+    root: Path,
+    image_index: Dict[str, List[Path]],
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Optional[pd.DataFrame]:
+    """
+    Detecta formato oficial SIIM-FISABIO-RSNA COVID-19 Detection:
+    - `train_study_level.csv` (4 classes em nível de estudo)
+    - `train_image_level.csv` (`id`, `boxes`, `label`, `StudyInstanceUID`)
+    Agrupa estritamente por `StudyInstanceUID` e preserva a coluna `boxes` para Pointing Game.
+    """
+    study_csv = next((p for p in csv_files if p.name.lower() == "train_study_level.csv"), None)
+    if study_csv is None:
+        study_csv = next((p for p in csv_files if "study_level" in p.name.lower()), None)
+    image_csv = next((p for p in csv_files if p.name.lower() == "train_image_level.csv"), None)
+    if image_csv is None:
+        image_csv = next((p for p in csv_files if "image_level" in p.name.lower()), None)
     if study_csv is None or image_csv is None:
         return None
 
     df_study = pd.read_csv(study_csv)
     df_img = pd.read_csv(image_csv)
 
-    study_cols = [
-        "Negative for Pneumonia",
-        "Typical Appearance",
-        "Indeterminate Appearance",
-        "Atypical Appearance",
-    ]
+    study_cols = (
+        cfg["data"]["siim"]["classes"]
+        if cfg and "siim" in cfg.get("data", {})
+        else [
+            "Negative for Pneumonia",
+            "Typical Appearance",
+            "Indeterminate Appearance",
+            "Atypical Appearance",
+        ]
+    )
     if not all(c in df_study.columns for c in study_cols):
         return None
+
+    # Indexa preferencialmente a subpasta `train/` se existir para evitar colisão com `test/` sem rótulos
+    train_subdir = root / "train"
+    siim_index = _index_all_images(train_subdir) if train_subdir.is_dir() else image_index
 
     df_study = df_study.copy()
     df_study["StudyInstanceUID"] = df_study["id"].astype(str).str.replace("_study", "", regex=False)
     label_idx = df_study[study_cols].values.argmax(axis=1)
-    df_study["label"] = label_idx
+    df_study["study_label"] = label_idx
     df_study["label_name"] = [study_cols[i] for i in label_idx]
 
     df_img = df_img.copy()
     df_img["image_id"] = df_img["id"].astype(str).str.replace("_image", "", regex=False)
-    merged = df_img.merge(df_study[["StudyInstanceUID", "label", "label_name"]], on="StudyInstanceUID", how="inner")
+    if "label" in df_img.columns:
+        df_img = df_img.rename(columns={"label": "image_level_label"})
+    merged = df_img.merge(
+        df_study[["StudyInstanceUID", "study_label", "label_name"]],
+        on="StudyInstanceUID",
+        how="inner",
+    )
 
     records: List[Dict[str, Any]] = []
     for _, row in merged.iterrows():
-        img_path = _resolve_image_path(str(row["image_id"]), root, image_index)
+        img_id = str(row["image_id"])
+        img_path = _resolve_image_path(img_id, root, siim_index)
         records.append(
             {
-                "image_id": str(row["image_id"]),
+                "image_id": img_id,
                 "patient_id": str(row["StudyInstanceUID"]),
                 "study_id": str(row["StudyInstanceUID"]),
                 "filepath": str(img_path) if img_path else "",
                 "label_raw": str(row["label_name"]),
-                "label": int(row["label"]),
+                "label": int(row["study_label"]),
                 "boxes": str(row["boxes"]) if "boxes" in row and pd.notna(row["boxes"]) else "",
+                "image_level_label": str(row["image_level_label"])
+                if "image_level_label" in row and pd.notna(row["image_level_label"])
+                else "",
                 "source_split": "train",
+                "patient_id_inferred": False,
             }
         )
     return pd.DataFrame(records)
@@ -372,12 +441,16 @@ def discover_and_prepare_dataset(
         with open(label_map_path, "r", encoding="utf-8") as f:
             raw_map = json.load(f)
         idx_to_label = {int(k): v for k, v in raw_map.items()}
+        has_official_test = bool((df_cached["split"] == "test").any())
         summary = {
             "num_images": int(len(df_cached)),
             "num_patients": int(df_cached["patient_id"].nunique()),
             "num_studies": int(df_cached["study_id"].nunique()),
             "num_classes": int(len(idx_to_label)),
-            "has_official_test": bool((df_cached["split"] == "test").any()),
+            "class_distribution": df_cached["label_raw"].value_counts().to_dict(),
+            "split_counts": df_cached["split"].value_counts().to_dict(),
+            "has_official_test": has_official_test,
+            "eval_split": "test" if has_official_test else "val",
             "cached": True,
         }
         return df_cached, idx_to_label, summary
@@ -388,7 +461,7 @@ def discover_and_prepare_dataset(
     csv_files = list(root.rglob("*.csv"))
     image_index = _index_all_images(root)
 
-    df_raw = _detect_siim_format(csv_files, root, image_index)
+    df_raw = _detect_siim_format(csv_files, root, image_index, cfg=cfg)
     detection_mode = "siim_official"
     if df_raw is None:
         df_raw = _detect_generic_csv(csv_files, root, image_index, cfg)
@@ -402,11 +475,17 @@ def discover_and_prepare_dataset(
             f"Não foi possível detectar CSVs ou pastas de imagens válidas em {root}."
         )
 
-    # Normaliza mapeamento de classes ordenadas deterministicamente
-    unique_labels = sorted(df_raw["label_raw"].astype(str).unique().tolist())
-    label_to_idx = {name: i for i, name in enumerate(unique_labels)}
-    idx_to_label = {i: name for name, i in label_to_idx.items()}
-    df_raw["label"] = df_raw["label_raw"].astype(str).map(label_to_idx)
+    # Normaliza mapeamento de classes (preserva ordem canônica SIIM quando aplicável)
+    if detection_mode == "siim_official":
+        siim_order = cfg["data"]["siim"]["classes"]
+        label_to_idx = {name: i for i, name in enumerate(siim_order)}
+        idx_to_label = {i: name for name, i in label_to_idx.items()}
+        df_raw["label"] = df_raw["label_raw"].astype(str).map(label_to_idx)
+    else:
+        unique_labels = sorted(df_raw["label_raw"].astype(str).unique().tolist())
+        label_to_idx = {name: i for i, name in enumerate(unique_labels)}
+        idx_to_label = {i: name for name, i in label_to_idx.items()}
+        df_raw["label"] = df_raw["label_raw"].astype(str).map(label_to_idx)
 
     # Verifica 100% dos arquivos (proibido subamostragem; remove apenas corrompidos/inexistentes)
     corrupted_records: List[Dict[str, str]] = []
@@ -414,7 +493,7 @@ def discover_and_prepare_dataset(
     img_widths: List[int] = []
     img_heights: List[int] = []
 
-    for idx_row, row in df_raw.iterrows():
+    for idx_row, row in tqdm(df_raw.iterrows(), total=len(df_raw), desc="Auditando imagens"):
         fpath = str(row["filepath"])
         if not fpath or not Path(fpath).is_file():
             corrupted_records.append(
